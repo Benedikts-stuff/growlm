@@ -67,3 +67,13 @@ def test_save_load_roundtrip(tmp_path):
 if __name__ == "__main__":
     for f in (test_growth_preserves_output, test_new_units_can_learn, test_birth_log):
         f(); print("ok", f.__name__)
+
+
+def test_active_snapshot_roundtrip():
+    m, x = tiny()
+    m.add_layer(1); m.add_head(1); m.add_neurons(1)
+    m2 = GrowLM.from_active(m.active_state(dtype=torch.float32))
+    assert m2.arch() == m.arch() and m2.log == m.log
+    assert torch.allclose(m2(x), m(x), atol=1e-6)
+    m3 = GrowLM.from_active(m.active_state())  # bf16: close, not equal
+    assert (m3(x) - m(x)).abs().max() < 0.05

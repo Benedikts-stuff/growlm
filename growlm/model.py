@@ -163,6 +163,38 @@ class GrowLM(nn.Module):
         m.load_state_dict(ck["model"])
         return m.to(device)
 
+    @torch.no_grad()
+    def active_state(self, dtype=torch.bfloat16):
+        """Only the active slices, for compact snapshots (~2 bytes per active param)."""
+        D = self.c.head_dim
+        blocks = {}
+        for i in self.order:
+            b = self.blocks[i]
+            k, n = b.heads * D, b.neurons
+            blocks[i] = {"n1": b.n1, "n2": b.n2, "qkv": b.qkv[:, :k], "wo": b.wo[:, :k], "w_gate": b.w_gate[:n],
+                         "w_up": b.w_up[:n], "w_down": b.w_down[:, :n]}
+            blocks[i] = {key: v.detach().to("cpu", dtype).clone() for key, v in blocks[i].items()}
+        return {"config": vars(self.c), "order": self.order, "arch": self.arch(), "births": self.log,
+                "emb": self.emb.detach().to("cpu", dtype).clone(), "norm": self.norm.detach().cpu().clone(),
+                "blocks": blocks}
+
+    @classmethod
+    @torch.no_grad()
+    def from_active(cls, d, device="cpu"):
+        m = cls(Config(**d["config"]))
+        m.order, m.log = list(d["order"]), d["births"]
+        m.emb.copy_(d["emb"].float()); m.norm.copy_(d["norm"].float())
+        D = m.c.head_dim
+        for a in d["arch"]:
+            b, w = m.blocks[a["layer"]], d["blocks"][a["layer"]]
+            b.heads, b.neurons = a["heads"], a["neurons"]
+            k, n = b.heads * D, b.neurons
+            b.n1.copy_(w["n1"].float()); b.n2.copy_(w["n2"].float())
+            b.qkv[:, :k].copy_(w["qkv"].float()); b.wo[:, :k].copy_(w["wo"].float())
+            b.w_gate[:n].copy_(w["w_gate"].float()); b.w_up[:n].copy_(w["w_up"].float())
+            b.w_down[:, :n].copy_(w["w_down"].float())
+        return m.to(device)
+
     def arch(self):
         return [{"layer": i, "heads": self.blocks[i].heads, "neurons": self.blocks[i].neurons} for i in self.order]
 

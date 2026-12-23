@@ -13,6 +13,7 @@ PYTHONPATH=. python -m growlm.pretrain --out /mnt/mimo/growlm/runs/m3 --tokens 1
 """
 import argparse
 import json
+import keyword
 import math
 import os
 import time
@@ -22,6 +23,7 @@ import torch
 import torch.nn.functional as F
 
 from growlm import grow as GR
+from growlm.data import load_tokenizer
 from growlm.model import Config, GrowLM
 
 DATA = "/mnt/mimo/growlm/data/python-edu"
@@ -45,18 +47,61 @@ def lm_loss(m, x, y):
     return F.cross_entropy(m(x).flatten(0, 1).float(), y.flatten())
 
 
+KINDS = ("newline", "space", "comment", "string", "keyword", "name", "number", "op")
+
+
+def token_kinds(tok):
+    """Kind of every vocab entry, from its text alone.
+    shortcut: a word inside a string or comment counts as "name"; use Python's tokenize on whole files if that matters."""
+    def kind(t):
+        s = t.strip()
+        if not s:
+            return "newline" if "\n" in t else "space"
+        if s.startswith("#"):
+            return "comment"
+        if "'" in s or '"' in s:
+            return "string"
+        if s in keyword.kwlist:
+            return "keyword"
+        if s.isidentifier():
+            return "name"
+        if s[0].isdigit():
+            return "number"
+        return "op"
+    return torch.tensor([KINDS.index(kind(tok.decode([i]))) for i in range(tok.get_vocab_size())])
+
+
 @torch.no_grad()
 def val_loss(m, val, ctx):
-    """Loss per position over the fixed val windows cut to `ctx` (mean over windows)."""
+    """Per-token loss over the fixed val windows cut to `ctx`: (loss, inputs, targets), each (windows, ctx)."""
     m.eval()
-    curve = 0.0
+    L, X, Y = [], [], []
     for x, y in val:
         x, y = x[:, :ctx], y[:, :ctx]
         with torch.autocast("cuda", torch.bfloat16):
-            l = F.cross_entropy(m(x).flatten(0, 1).float(), y.flatten(), reduction="none").view(y.shape)
-        curve = curve + l.mean(0)
+            L.append(F.cross_entropy(m(x).flatten(0, 1).float(), y.flatten(), reduction="none").view(y.shape))
+        X.append(x); Y.append(y)
     m.train()
-    return curve / len(val)
+    return torch.cat(L), torch.cat(X), torch.cat(Y)
+
+
+def loss_by_kind(L, Y, kinds):
+    k = kinds.to(Y.device)[Y]
+    return {name: round(L[k == i].mean().item(), 4) for i, name in enumerate(KINDS) if (k == i).any()}
+
+
+def hardest(L, X, Y, tok, kinds, n=8, skip=64, before=48):
+    """The n val tokens with the highest loss (after `skip` positions of context), with the code before them: what the
+    model found hardest at this moment. Goes into the event's birth certificate."""
+    flat = L[:, skip:].flatten().topk(n).indices
+    rows = []
+    for i in flat.tolist():
+        w, t = divmod(i, L.size(1) - skip)
+        t += skip
+        tgt = Y[w, t].item()
+        rows.append({"loss": round(L[w, t].item(), 3), "kind": KINDS[kinds[tgt]], "target": tok.decode([tgt]),
+                     "context": tok.decode(X[w, max(0, t + 1 - before):t + 1].tolist())})
+    return rows
 
 
 def ctx_gain(curve):
@@ -165,6 +210,8 @@ def main():
     ap.add_argument("--static", help="layers,heads,neurons: fixed model, no growth (baseline / A/B)")
     ap.add_argument("--hours", type=float, default=3.0, help="stop cleanly (and checkpoint) after this long")
     ap.add_argument("--save-every", type=int, default=500, help="steps")
+    ap.add_argument("--snapshot-tokens", type=float, default=5e8,
+                    help="keep the active weights (bf16) every this many tokens: model family, unit histories")
     ap.add_argument("--resume", action="store_true")
     ap.add_argument("--seed", type=int, default=0)
     a = ap.parse_args()
@@ -177,6 +224,9 @@ def main():
     vr = np.random.default_rng(1234)  # fixed val windows at max ctx
     val = [valw.batch(8, a.max_ctx, vr, dev) for _ in range(a.val_windows // 8)]
     decay_start = a.tokens * (1 - a.decay_frac)
+    tok = load_tokenizer()
+    kinds = token_kinds(tok)
+    os.makedirs(os.path.join(a.out, "snapshots"), exist_ok=True)
 
     gns = NoiseScale()
     if a.resume:
@@ -207,7 +257,8 @@ def main():
         decider = GR.Decider(a.patience, a.min_rel, warmup=0)
         ctrl = GR.Controller(frac=a.grow_frac, kappa=a.kappa, min_rel=a.min_rel)
         st = {"step": 0, "tokens": 0, "compute": 0, "events": 0, "ctx": a.ctx, "batch_tokens": a.batch_tokens,
-              "micro_tokens": a.micro_tokens, "next_eval": a.eval_tokens, "stable_saved": False, "sec": 0.0, "hist": []}
+              "micro_tokens": a.micro_tokens, "next_eval": a.eval_tokens, "next_snap": 0, "stable_saved": False,
+              "sec": 0.0, "hist": []}
     mode = "a" if a.resume else "w"
     log, events = open(os.path.join(a.out, "log.jsonl"), mode), open(os.path.join(a.out, "events.jsonl"), mode)
     ev = lambda d: (events.write(json.dumps(d) + "\n"), events.flush())
@@ -248,15 +299,21 @@ def main():
         opt.step()
         st["tokens"] += n_tok
         st["compute"] += n_tok * m.active_params()
+        if st["tokens"] >= st["next_snap"]:
+            torch.save({**m.active_state(), "tokens": st["tokens"], "step": step},
+                       os.path.join(a.out, "snapshots", f"t{st['tokens'] / 1e6:07.0f}M.pt"))
+            st["next_snap"] += a.snapshot_tokens
 
         if st["tokens"] >= st["next_eval"] or st["tokens"] >= a.tokens:
             st["next_eval"] += a.eval_tokens
-            curve = val_loss(m, val, ctx)
-            vl, gain = curve.mean().item(), ctx_gain(curve)
+            L, X, Y = val_loss(m, val, ctx)
+            curve = L.mean(0)
+            vl, gain, by_kind = curve.mean().item(), ctx_gain(curve), loss_by_kind(L, Y, kinds)
             bn = gns.value()
             st["sec"] = sec0 + time.time() - t0
             rec = {"step": step, "tokens": st["tokens"], "ctx": ctx, "lr": lr, "loss": round(loss.item(), 4),
                    "val": round(vl, 4), "val512": round(curve[:512].mean().item(), 4), "ctx_gain": round(gain, 4),
+                   "by_kind": by_kind,
                    "batch": st["batch_tokens"], "noise_scale": bn, "compute": st["compute"],
                    "active_params": m.active_params(), "arch": m.arch(), "ctrl": {k: v for k, v in ctrl.state().items() if k != "pending"},
                    "sec": round(st["sec"])}
@@ -300,7 +357,9 @@ def main():
                 batches = [train.batch(a.tiny_seqs, ctx, rng, dev) for _ in range(2)]
                 width, depth, heads = GR.tiny_scores(m, batches)
                 decision, _, _ = GR.tiny_decide(width, depth, ctrl.kappa, heads, ctrl.kappa_head)
-                info = {"event": st["events"], "step": step, "tokens": st["tokens"], "val": round(vl, 4), "ctx": ctx}
+                # birth certificate: when, where, why (scores), and what the model got wrong at that moment
+                info = {"event": st["events"], "step": step, "tokens": st["tokens"], "val": round(vl, 4), "ctx": ctx,
+                        "by_kind": by_kind}
                 ids = []
                 if decision == "depth":
                     press = [u["score"] * (u["sig"] > 0) for u in depth]
@@ -318,7 +377,8 @@ def main():
                 if ids:
                     ctrl.start(decision, vl, st["compute"], GR.Controller.expected_slope(st["hist"]))
                     ctrl.pending["tokens"] = st["tokens"]
-                ev({**info, "decision": decision, "units": ids, "ctrl": {k: v for k, v in ctrl.state().items() if k != "pending"},
+                ev({**info, "decision": decision, "units": ids, "hardest": hardest(L, X, Y, tok, kinds),
+                    "ctrl": {k: v for k, v in ctrl.state().items() if k != "pending"},
                     "tiny": {"width": width, "depth": depth, "heads": heads}, "arch": m.arch(),
                     "active_params": m.active_params()})
                 st["events"] += 1

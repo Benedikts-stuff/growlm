@@ -68,3 +68,18 @@ def test_opt_groups_and_lr_scale():
     assert lr_scale(m, f"down{lid}", ref_neurons=n) == 1.0
     assert lr_scale(m, "down3") == 1.0  # inactive layer
     assert lr_scale(m, "base") == 1.0
+
+
+def test_hardest_and_kinds():
+    from growlm.data import load_tokenizer
+    from growlm.pretrain import KINDS, hardest, loss_by_kind, token_kinds
+    tok = load_tokenizer()
+    kinds = token_kinds(tok)
+    ids = tok.encode("def f(x):\n    return x + 42\n" * 8).ids
+    X = torch.tensor([ids[:-1]]); Y = torch.tensor([ids[1:]])
+    L = torch.zeros(Y.shape); L[0, 70] = 9.0
+    rows = hardest(L, X, Y, tok, kinds, n=1, skip=64)
+    assert rows[0]["loss"] == 9.0 and rows[0]["target"] == tok.decode([ids[71]])
+    assert rows[0]["context"].endswith(tok.decode(ids[60:71])[-5:])
+    by = loss_by_kind(L, Y, kinds)
+    assert set(by) <= set(KINDS) and "keyword" in by
