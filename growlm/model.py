@@ -110,12 +110,18 @@ class GrowLM(nn.Module):
         m.add_neurons(0, **info)
         return m
 
-    def forward(self, idx):
+    def hidden(self, idx):
         T = idx.size(1)
         x = F.embedding(idx, self.emb)
         for i in self.order:
             x = self.blocks[i](x, self.cos[:T], self.sin[:T])
-        return F.linear(rms(x, self.norm), self.emb)
+        return rms(x, self.norm)
+
+    def logits(self, h):
+        return F.linear(h, self.emb)
+
+    def forward(self, idx):
+        return self.logits(self.hidden(idx))
 
     def _birth(self, kind, layer_id, slot, info):
         uid = len(self.log)
@@ -138,6 +144,16 @@ class GrowLM(nn.Module):
     def add_head(self, pos, **info):
         lid = self.order[pos]
         return self._birth("head", lid, self.blocks[lid].grow_head(), info)
+
+    @classmethod
+    def load(cls, path, device="cpu"):
+        ck = torch.load(path, map_location=device)
+        m = cls(Config(**ck["config"]))
+        m.order, m.log = ck["order"], ck["births"]
+        for a in ck["arch"]:
+            m.blocks[a["layer"]].heads, m.blocks[a["layer"]].neurons = a["heads"], a["neurons"]
+        m.load_state_dict(ck["model"])
+        return m.to(device)
 
     def arch(self):
         return [{"layer": i, "heads": self.blocks[i].heads, "neurons": self.blocks[i].neurons} for i in self.order]

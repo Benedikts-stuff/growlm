@@ -52,6 +52,18 @@ def test_birth_log():
     assert m.active_params() == 6720
 
 
+def test_save_load_roundtrip(tmp_path):
+    m, x = tiny()
+    m.add_layer(1); m.add_neurons(1)
+    p = tmp_path / "m.pt"
+    torch.save({"model": m.state_dict(), "arch": m.arch(), "order": m.order, "births": m.log,
+                "config": vars(m.c)}, p)
+    m2 = GrowLM.load(p)
+    with torch.no_grad():
+        assert torch.equal(m(x), m2(x))
+    assert m2.arch() == m.arch() and m2.log == m.log
+
+
 if __name__ == "__main__":
     for f in (test_growth_preserves_output, test_new_units_can_learn, test_birth_log):
         f(); print("ok", f.__name__)
