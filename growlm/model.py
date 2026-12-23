@@ -49,18 +49,26 @@ class Block(nn.Module):
         self.heads = 0    # active counts; a block with 0/0 is exactly the identity
         self.neurons = 0
 
-    def forward(self, x, cos, sin):
-        B, T, _ = x.shape
+    def attn_heads(self, h1, cos, sin):
+        """Per-head attention outputs before wo, (B, T, heads*head_dim)."""
+        B, T, _ = h1.shape
+        k, D = self.heads * self.c.head_dim, self.c.head_dim
+        q, kk, v = (F.linear(h1, self.qkv[i, :k]).view(B, T, self.heads, D).transpose(1, 2) for i in range(3))
+        a = F.scaled_dot_product_attention(rope(q, cos, sin), rope(kk, cos, sin), v, is_causal=True)
+        return a.transpose(1, 2).reshape(B, T, k)
+
+    def forward(self, x, cos, sin, probe=None):
+        h1 = rms(x, self.n1) if self.heads or probe is not None else None
         if self.heads:
-            k, D = self.heads * self.c.head_dim, self.c.head_dim
-            h = rms(x, self.n1)
-            q, kk, v = (F.linear(h, self.qkv[i, :k]).view(B, T, self.heads, D).transpose(1, 2) for i in range(3))
-            a = F.scaled_dot_product_attention(rope(q, cos, sin), rope(kk, cos, sin), v, is_causal=True)
-            x = x + F.linear(a.transpose(1, 2).reshape(B, T, k), self.wo[:, :k])
+            x = x + F.linear(self.attn_heads(h1, cos, sin), self.wo[:, :self.heads * self.c.head_dim])
+        mid = x
+        h = rms(x, self.n2)
         if self.neurons:
             n = self.neurons
-            h = rms(x, self.n2)
             x = x + F.linear(F.silu(F.linear(h, self.w_gate[:n])) * F.linear(h, self.w_up[:n]), self.w_down[:, :n])
+        if probe is not None:
+            # MLP input, block output, attention input, residual after attention: for growth scores
+            probe.append((h, x, h1, mid))
         return x
 
     @torch.no_grad()
@@ -110,11 +118,11 @@ class GrowLM(nn.Module):
         m.add_neurons(0, **info)
         return m
 
-    def hidden(self, idx):
+    def hidden(self, idx, probe=None):
         T = idx.size(1)
         x = F.embedding(idx, self.emb)
         for i in self.order:
-            x = self.blocks[i](x, self.cos[:T], self.sin[:T])
+            x = self.blocks[i](x, self.cos[:T], self.sin[:T], probe)
         return rms(x, self.norm)
 
     def logits(self, h):

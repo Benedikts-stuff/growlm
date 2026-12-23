@@ -16,7 +16,8 @@ MARK = "\n# output:\n"
 
 
 def load_tokenizer(path=TOKENIZER):
-    return Tokenizer.from_file(path).compile()
+    t = Tokenizer.from_file(path)
+    return t.compile() if hasattr(t, "compile") else t  # tokenizers>=1.0 compiles; transformers pins 0.x
 
 
 def run(code):

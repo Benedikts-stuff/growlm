@@ -1,0 +1,341 @@
+"""M3: grow a Python LM on real code (python-edu tokens), next-token loss on every position.
+
+Everything that shapes the run adapts from measurements instead of being fixed:
+- when to grow: the val loss stops improving by `min_rel` (Decider); the Controller tunes min_rel by whether growth paid
+- what/where: TINY bottleneck scores for neurons (width), a new layer (depth) and a new head (attention)
+- how much: the width step `frac`, and the width-vs-depth / width-vs-head thresholds, tuned by the Controller
+- context: doubles (up to --max-ctx) while the model still gains from the last doubling (ctx_gain)
+- batch size: follows the gradient noise scale (McCandlish et al. 2018), estimated from the micro-batches for free
+- LR per layer: output weights scale with 1/fan-in beyond a reference width (muP-style)
+The schedule runs on tokens (batch size changes the steps). Stops cleanly after --hours and resumes with --resume.
+
+PYTHONPATH=. python -m growlm.pretrain --out /mnt/mimo/growlm/runs/m3 --tokens 15e9 --hours 8
+"""
+import argparse
+import json
+import math
+import os
+import time
+
+import numpy as np
+import torch
+import torch.nn.functional as F
+
+from growlm import grow as GR
+from growlm.model import Config, GrowLM
+
+DATA = "/mnt/mimo/growlm/data/python-edu"
+
+
+class Windows:
+    """Random contiguous windows from a flat uint16 token file (documents separated by EOS). Windows start anywhere in
+    the stream, so a position in the window says only how much context precedes it, not where it is in a file.
+    shortcut: attention crosses document boundaries inside a window (GPT-style packing); mask per doc if it matters."""
+
+    def __init__(self, path):
+        self.a = np.memmap(path, dtype=np.uint16, mode="r")
+
+    def batch(self, n, T, rng, device):
+        s = rng.integers(0, self.a.size - T - 1, n)
+        w = torch.from_numpy(self.a[s[:, None] + np.arange(T + 1)].astype(np.int64)).to(device)
+        return w[:, :-1], w[:, 1:]
+
+
+def lm_loss(m, x, y):
+    return F.cross_entropy(m(x).flatten(0, 1).float(), y.flatten())
+
+
+@torch.no_grad()
+def val_loss(m, val, ctx):
+    """Loss per position over the fixed val windows cut to `ctx` (mean over windows)."""
+    m.eval()
+    curve = 0.0
+    for x, y in val:
+        x, y = x[:, :ctx], y[:, :ctx]
+        with torch.autocast("cuda", torch.bfloat16):
+            l = F.cross_entropy(m(x).flatten(0, 1).float(), y.flatten(), reduction="none").view(y.shape)
+        curve = curve + l.mean(0)
+    m.train()
+    return curve / len(val)
+
+
+def ctx_gain(curve):
+    """How much the model gains from the last doubling of its context: relative loss drop from positions
+    [ctx/4, ctx/2) to [ctx/2, ctx). Still large -> the next doubling likely helps too."""
+    c = curve.numel()
+    a, b = curve[c // 4:c // 2].mean(), curve[c // 2:].mean()
+    return ((a - b) / curve.mean()).item()
+
+
+def make_opt(m, lr, fused=False):
+    """AdamW with its own group for each layer's output weights (w_down, wo), so their LR can follow the layer's width."""
+    groups = [{"params": [m.emb] + [p for b in m.blocks for p in (b.qkv, b.w_gate, b.w_up)], "weight_decay": 0.1, "key": "base"}]
+    for i, b in enumerate(m.blocks):
+        groups += [{"params": [b.w_down], "weight_decay": 0.1, "key": f"down{i}"},
+                   {"params": [b.wo], "weight_decay": 0.1, "key": f"wo{i}"}]
+    groups.append({"params": [m.norm] + [p for b in m.blocks for p in (b.n1, b.n2)], "weight_decay": 0.0, "key": "norm"})
+    return torch.optim.AdamW(groups, lr=lr, betas=(0.9, 0.95), fused=fused)
+
+
+def lr_scale(m, key, ref_neurons=256, ref_heads=2, cap=1.0):
+    """muP-style: with Adam every weight moves ~lr, and a layer's output sums over its fan-in, so the same LR hits a
+    2048-neuron layer 128x harder than a 16-neuron one. Output weights get LR ~ 1/fan-in beyond the reference width.
+    A/B runs: boosting narrow layers (cap 4, ref 2048) was 1.5% worse; slowing wide ones (this) 3.5% better."""
+    if key.startswith("down"):
+        n = m.blocks[int(key[4:])].neurons
+        return min(cap, ref_neurons / n) if n else 1.0
+    if key.startswith("wo"):
+        h = m.blocks[int(key[2:])].heads
+        return min(cap, ref_heads / h) if h else 1.0
+    return 1.0
+
+
+class NoiseScale:
+    """Gradient noise scale B = tr(Sigma) / |G|^2 from two batch sizes we already have: one micro-batch (|g_s|^2) and
+    the accumulated batch (|g_b|^2), since E|g_B|^2 = |G|^2 + tr(Sigma)/B. Both parts are averaged (EMA) separately,
+    as the single-step estimates are very noisy (McCandlish et al. 2018, appendix A)."""
+
+    def __init__(self, beta=0.99):
+        self.beta, self.g2, self.s, self.n = beta, 0.0, 0.0, 0
+
+    def add(self, gs2, bs, gb2, bb):
+        g2 = (bb * gb2 - bs * gs2) / (bb - bs)
+        s = (gs2 - gb2) / (1 / bs - 1 / bb)
+        self.g2 = self.beta * self.g2 + (1 - self.beta) * g2
+        self.s = self.beta * self.s + (1 - self.beta) * s
+        self.n += 1
+
+    def value(self):
+        if self.n < 20 or self.g2 <= 0:
+            return None
+        k = 1 - self.beta ** self.n  # bias correction cancels in the ratio, kept for readability
+        return (self.s / k) / (self.g2 / k)
+
+    def state(self):
+        return vars(self).copy()
+
+    def load(self, s):
+        for k, v in s.items():
+            setattr(self, k, v)
+
+
+def grad_sq(m):
+    gs = [p.grad for p in m.parameters() if p.grad is not None]
+    return sum(n.float() ** 2 for n in torch._foreach_norm(gs)).item()
+
+
+def save(path, m, opt, state):
+    tmp = path + ".tmp"
+    torch.save({"model": m.state_dict(), "arch": m.arch(), "order": m.order, "births": m.log, "config": vars(m.c),
+                "opt": opt.state_dict(), "state": state}, tmp)
+    os.replace(tmp, path)  # never leave a half-written checkpoint
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--out", required=True)
+    ap.add_argument("--data", default=DATA)
+    ap.add_argument("--tokens", type=float, default=15e9, help="token budget (sets the LR schedule)")
+    ap.add_argument("--batch-tokens", type=int, default=65536, help="start value; follows the gradient noise scale")
+    ap.add_argument("--batch-range", default="32768,1048576")
+    ap.add_argument("--fixed-batch", action="store_true", help="ablation")
+    ap.add_argument("--micro-tokens", type=int, default=16384, help="per forward; full-vocab logits need ~13 B/token")
+    ap.add_argument("--ctx", type=int, default=512, help="start context; doubles while the model gains from it")
+    ap.add_argument("--max-ctx", type=int, default=2048)
+    ap.add_argument("--fixed-ctx", action="store_true", help="ablation")
+    ap.add_argument("--layers", type=int, default=24, help="caps (24 x 8 heads x 2048 neurons = ~125M with embedding)")
+    ap.add_argument("--heads", type=int, default=8)
+    ap.add_argument("--neurons", type=int, default=2048)
+    ap.add_argument("--lr", type=float, default=1e-3)
+    ap.add_argument("--warmup-tokens", type=float, default=3.3e7)
+    ap.add_argument("--decay-frac", type=float, default=0.2,
+                    help="WSD: constant LR, then cosine to 10%% over the last fraction of tokens; stable.pt is saved "
+                         "where the decay starts, so a run can be extended from there")
+    ap.add_argument("--grow-frac", type=float, default=0.5, help="start value; the Controller adapts it")
+    ap.add_argument("--no-mup", action="store_true", help="same LR for every layer (ablation)")
+    ap.add_argument("--eval-tokens", type=float, default=1.64e7)
+    ap.add_argument("--judge-tokens", type=float, default=6.55e7, help="window after an event before it is judged")
+    ap.add_argument("--val-windows", type=int, default=64)
+    ap.add_argument("--patience", type=int, default=2)
+    ap.add_argument("--min-rel", type=float, default=0.05,
+                    help="start value (eager: early growth is cheap, the Controller makes it more cautious if growth does not pay)")
+    ap.add_argument("--kappa", type=float, default=3.0, help="start value; the Controller adapts it")
+    ap.add_argument("--tiny-seqs", type=int, default=8, help="sequences per TINY batch (two batches)")
+    ap.add_argument("--no-grow", action="store_true", help="keep the seed (ablation)")
+    ap.add_argument("--static", help="layers,heads,neurons: fixed model, no growth (baseline / A/B)")
+    ap.add_argument("--hours", type=float, default=3.0, help="stop cleanly (and checkpoint) after this long")
+    ap.add_argument("--save-every", type=int, default=500, help="steps")
+    ap.add_argument("--resume", action="store_true")
+    ap.add_argument("--seed", type=int, default=0)
+    a = ap.parse_args()
+
+    os.makedirs(a.out, exist_ok=True)
+    dev = "cuda"
+    bmin, bmax = map(int, a.batch_range.split(","))
+    ck_path = os.path.join(a.out, "last.pt")
+    train, valw = Windows(os.path.join(a.data, "train.bin")), Windows(os.path.join(a.data, "val.bin"))
+    vr = np.random.default_rng(1234)  # fixed val windows at max ctx
+    val = [valw.batch(8, a.max_ctx, vr, dev) for _ in range(a.val_windows // 8)]
+    decay_start = a.tokens * (1 - a.decay_frac)
+
+    gns = NoiseScale()
+    if a.resume:
+        ck = torch.load(ck_path, map_location=dev, weights_only=False)
+        m = GrowLM.load(ck_path, dev)
+        opt = make_opt(m, a.lr, fused=True)
+        opt.load_state_dict(ck["opt"])
+        st = ck["state"]
+        ctrl = GR.Controller(); ctrl.load(st["ctrl"])
+        gns.load(st["gns"])
+        decider = GR.Decider(a.patience, ctrl.min_rel, warmup=0)
+        decider.best, decider.stale = st["dec_best"], st["dec_stale"]
+        rng = np.random.default_rng(); rng.bit_generator.state = st["rng"]
+        torch.set_rng_state(st["torch_rng"].cpu()); torch.cuda.set_rng_state(st["cuda_rng"].cpu())
+        print(f"resumed at step {st['step']}, {st['tokens'] / 1e9:.3f}B tokens, arch {m.arch()}")
+    else:
+        torch.manual_seed(a.seed)
+        rng = np.random.default_rng(a.seed)
+        c = Config(max_layers=a.layers, max_heads=a.heads, max_neurons=a.neurons, ctx=a.max_ctx)
+        if a.static:
+            from growlm.train import build_static
+            m = build_static(c, *map(int, a.static.split(","))).to(dev)
+            a.no_grow = True
+        else:
+            m = GrowLM.seed(c, step=0, tokens=0, event=-1, decision="seed").to(dev)
+        m.log.append({"id": len(m.log), "kind": "context", "ctx": a.ctx, "step": 0, "tokens": 0})
+        opt = make_opt(m, a.lr, fused=True)
+        decider = GR.Decider(a.patience, a.min_rel, warmup=0)
+        ctrl = GR.Controller(frac=a.grow_frac, kappa=a.kappa, min_rel=a.min_rel)
+        st = {"step": 0, "tokens": 0, "compute": 0, "events": 0, "ctx": a.ctx, "batch_tokens": a.batch_tokens,
+              "micro_tokens": a.micro_tokens, "next_eval": a.eval_tokens, "stable_saved": False, "sec": 0.0, "hist": []}
+    mode = "a" if a.resume else "w"
+    log, events = open(os.path.join(a.out, "log.jsonl"), mode), open(os.path.join(a.out, "events.jsonl"), mode)
+    ev = lambda d: (events.write(json.dumps(d) + "\n"), events.flush())
+    print(f"active params {m.active_params() / 1e6:.2f}M  arch {m.arch()}  {a.tokens / 1e9:.1f}B tokens", flush=True)
+
+    t0, sec0 = time.time(), st["sec"]
+    while st["tokens"] < a.tokens:
+        step = st["step"] = st["step"] + 1
+        ctx = st["ctx"]
+        if not st["stable_saved"] and st["tokens"] >= decay_start:
+            save(os.path.join(a.out, "stable.pt"), m, opt, st)
+            st["stable_saved"] = True
+        d = max(0.0, (st["tokens"] - decay_start) / (a.tokens - decay_start))
+        lr = a.lr * min(1.0, (st["tokens"] + 1) / a.warmup_tokens) * (0.1 + 0.9 * 0.5 * (1 + math.cos(math.pi * d)))
+        for g in opt.param_groups:
+            g["lr"] = lr * (1.0 if a.no_mup else lr_scale(m, g["key"]))
+        while True:  # unattended runs: on OOM (the model grew) halve the micro-batch and redo the step
+            try:
+                opt.zero_grad(set_to_none=True)
+                mt = min(st["micro_tokens"], st["batch_tokens"] // 2)  # >= 2 micro-batches for the noise scale
+                micro = max(2, st["batch_tokens"] // mt)
+                for i in range(micro):
+                    x, y = train.batch(max(1, mt // ctx), ctx, rng, dev)
+                    with torch.autocast("cuda", torch.bfloat16):
+                        loss = lm_loss(m, x, y)
+                    (loss / micro).backward()
+                    if i == 0:
+                        gs2 = grad_sq(m) * micro ** 2  # the first micro-batch's own gradient
+                break
+            except torch.OutOfMemoryError:
+                opt.zero_grad(set_to_none=True); loss = x = y = None; torch.cuda.empty_cache()
+                assert st["micro_tokens"] > ctx, "OOM with a single sequence per micro-batch"
+                st["micro_tokens"] //= 2
+                print(f"OOM: micro-batch now {st['micro_tokens']} tokens", flush=True)
+        n_tok = micro * x.numel()
+        gns.add(gs2, x.numel(), grad_sq(m), n_tok)
+        torch.nn.utils.clip_grad_norm_(m.parameters(), 1.0)
+        opt.step()
+        st["tokens"] += n_tok
+        st["compute"] += n_tok * m.active_params()
+
+        if st["tokens"] >= st["next_eval"] or st["tokens"] >= a.tokens:
+            st["next_eval"] += a.eval_tokens
+            curve = val_loss(m, val, ctx)
+            vl, gain = curve.mean().item(), ctx_gain(curve)
+            bn = gns.value()
+            st["sec"] = sec0 + time.time() - t0
+            rec = {"step": step, "tokens": st["tokens"], "ctx": ctx, "lr": lr, "loss": round(loss.item(), 4),
+                   "val": round(vl, 4), "val512": round(curve[:512].mean().item(), 4), "ctx_gain": round(gain, 4),
+                   "batch": st["batch_tokens"], "noise_scale": bn, "compute": st["compute"],
+                   "active_params": m.active_params(), "arch": m.arch(), "ctrl": {k: v for k, v in ctrl.state().items() if k != "pending"},
+                   "sec": round(st["sec"])}
+            log.write(json.dumps(rec) + "\n"); log.flush()
+            print(f"{step:7d} {st['tokens'] / 1e9:6.3f}B ctx {ctx:4d} bs {st['batch_tokens'] // 1024:4d}k loss {loss.item():.3f}"
+                  f" val {vl:.3f} gain {gain:.3f} B_noise {bn or 0:.0f}  {m.active_params() / 1e6:.2f}M {len(m.order)}L"
+                  f"  {st['sec'] / 60:.0f}min", flush=True)
+            st["hist"] = (st["hist"] + [(step, vl, st["compute"])])[-5:]
+            growing = st["tokens"] < decay_start  # no changes while the LR decays: new units would get no time
+
+            # batch size follows the noise scale (powers of two, so it doesn't jitter)
+            if bn and not a.fixed_batch:
+                target = 2 ** round(math.log2(min(max(bn, bmin), bmax)))
+                if target != st["batch_tokens"]:
+                    ev({"event": "batch", "step": step, "tokens": st["tokens"], "from": st["batch_tokens"], "to": target,
+                        "noise_scale": bn})
+                    print(f"  >> batch {st['batch_tokens'] // 1024}k -> {target // 1024}k (noise scale {bn:.0f})", flush=True)
+                    st["batch_tokens"] = target
+
+            if ctrl.pending and st["tokens"] >= ctrl.pending["tokens"] + a.judge_tokens:
+                fb = ctrl.update(vl, st["compute"], ctx_gain=gain)
+                decider.min_rel = ctrl.min_rel
+                ev({"event": "feedback", "step": step, "tokens": st["tokens"], **fb})
+                print(f"  .. feedback {fb['kind']}: {'paid off' if fb['paid'] else 'did not pay off'} -> "
+                      + " ".join(f"{k} {v:.3g}" for k, v in ctrl.state().items() if k != "pending"), flush=True)
+
+            # context doubles while the last doubling still pays
+            if growing and not a.fixed_ctx and not ctrl.pending and ctx < a.max_ctx and gain > ctrl.ctx_gain:
+                st["ctx"] = ctx * 2
+                m.log.append({"id": len(m.log), "kind": "context", "ctx": st["ctx"], "step": step, "tokens": st["tokens"],
+                              "gain": gain})
+                ev({"event": "context", "step": step, "tokens": st["tokens"], "ctx": st["ctx"], "gain": gain})
+                ctrl.start("context", vl, st["compute"], 0.0)
+                ctrl.pending["tokens"] = st["tokens"]
+                decider.reset(); st["hist"] = []  # loss at a new length is not comparable
+                print(f"--> context {st['ctx']} (gain from the last doubling {gain:.3f} > {ctrl.ctx_gain:.3f})", flush=True)
+                continue
+
+            trigger = decider.update(step, vl)
+            if trigger and growing and not a.no_grow and not ctrl.pending:
+                batches = [train.batch(a.tiny_seqs, ctx, rng, dev) for _ in range(2)]
+                width, depth, heads = GR.tiny_scores(m, batches)
+                decision, _, _ = GR.tiny_decide(width, depth, ctrl.kappa, heads, ctrl.kappa_head)
+                info = {"event": st["events"], "step": step, "tokens": st["tokens"], "val": round(vl, 4), "ctx": ctx}
+                ids = []
+                if decision == "depth":
+                    press = [u["score"] * (u["sig"] > 0) for u in depth]
+                    ids = GR.grow(m, "depth", press, info, exact=True, like_neighbor=True)
+                elif decision == "width":  # every layer with a significant bottleneck and room grows
+                    for p, u in enumerate(width):
+                        if u["sig"] and m.blocks[m.order[p]].neurons < m.c.max_neurons:
+                            press = [float(q == p) for q in range(len(width))]
+                            ids += GR.grow(m, "width", press, info, exact=True, frac=ctrl.frac, head_rule=False)
+                elif decision == "head":  # one head in every layer whose head score beats its own width score
+                    for p, (u, w) in enumerate(zip(heads, width)):
+                        if u["sig"] and u["score"] > ctrl.kappa_head * (w["score"] if w["sig"] else 0.0) \
+                                and m.blocks[m.order[p]].heads < m.c.max_heads:
+                            ids.append(m.add_head(p, **info, decision="head", pressure=u["score"]))
+                if ids:
+                    ctrl.start(decision, vl, st["compute"], GR.Controller.expected_slope(st["hist"]))
+                    ctrl.pending["tokens"] = st["tokens"]
+                ev({**info, "decision": decision, "units": ids, "ctrl": {k: v for k, v in ctrl.state().items() if k != "pending"},
+                    "tiny": {"width": width, "depth": depth, "heads": heads}, "arch": m.arch(),
+                    "active_params": m.active_params()})
+                st["events"] += 1
+                top = lambda us: f"{max(u['score'] for u in us):.2e}/sig{max(u['sig'] for u in us)}"
+                print(f"  ++ event #{info['event']} w={top(width)} d={top(depth)} h={top(heads)} -> {decision}:"
+                      f" {len(ids)} units, {len(m.order)}L {m.active_params() / 1e6:.2f}M", flush=True)
+        out_of_time = time.time() - t0 > a.hours * 3600
+        if step % a.save_every == 0 or st["tokens"] >= a.tokens or out_of_time:
+            st.update(sec=sec0 + time.time() - t0, dec_best=decider.best, dec_stale=decider.stale, ctrl=ctrl.state(),
+                      gns=gns.state(), rng=rng.bit_generator.state, torch_rng=torch.get_rng_state(),
+                      cuda_rng=torch.cuda.get_rng_state())
+            save(ck_path, m, opt, st)
+        if out_of_time:
+            print(f"time limit reached at step {step}; continue with --resume", flush=True)
+            return
+    save(os.path.join(a.out, "final.pt"), m, opt, st)
+
+
+if __name__ == "__main__":
+    main()
