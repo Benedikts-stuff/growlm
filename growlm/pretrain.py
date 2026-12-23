@@ -1,9 +1,10 @@
 """M3: grow a Python LM on real code (python-edu tokens), next-token loss on every position.
 
 Everything that shapes the run adapts from measurements instead of being fixed:
-- when to grow: the val loss stops improving by `min_rel` (Decider); the Controller tunes min_rel by whether growth paid
-- what/where: TINY bottleneck scores for neurons (width), a new layer (depth) and a new head (attention)
-- how much: the width step `frac`, and the width-vs-depth / width-vs-head thresholds, tuned by the Controller
+- where: TINY bottleneck scores for neurons (width), a new layer (depth) and a new head (attention), per layer
+- which kind and when: Thompson sampling over the kinds on measured outcomes, TINY score per param as context; grow
+  as soon as the predicted gain beats continuing (Staged-Training style), or at a plateau (min_rel, tuned by outcome)
+- how much: the width step `frac`, tuned by outcome; events are judged over a window relative to the tokens so far
 - context: doubles (up to --max-ctx) while the model still gains from the last doubling (ctx_gain)
 - batch size: follows the gradient noise scale (McCandlish et al. 2018), estimated from the micro-batches for free
 - LR per layer: output weights scale with 1/fan-in beyond a reference width (muP-style)
@@ -198,13 +199,15 @@ def main():
                          "where the decay starts, so a run can be extended from there")
     ap.add_argument("--grow-frac", type=float, default=0.5, help="start value; the Controller adapts it")
     ap.add_argument("--no-mup", action="store_true", help="same LR for every layer (ablation)")
-    ap.add_argument("--eval-tokens", type=float, default=1.64e7)
-    ap.add_argument("--judge-tokens", type=float, default=6.55e7, help="window after an event before it is judged")
+    ap.add_argument("--eval-tokens", type=float, default=1.64e7, help="max eval interval")
+    ap.add_argument("--eval-min", type=float, default=4e6, help="min eval interval; in between 2%% of the tokens so far")
+    ap.add_argument("--judge-frac", type=float, default=0.1,
+                    help="an event is judged after max(2 evals, this fraction of the tokens so far): young models "
+                         "change fast, so they can grow often")
     ap.add_argument("--val-windows", type=int, default=64)
     ap.add_argument("--patience", type=int, default=2)
     ap.add_argument("--min-rel", type=float, default=0.05,
                     help="start value (eager: early growth is cheap, the Controller makes it more cautious if growth does not pay)")
-    ap.add_argument("--kappa", type=float, default=3.0, help="start value; the Controller adapts it")
     ap.add_argument("--tiny-seqs", type=int, default=8, help="sequences per TINY batch (two batches)")
     ap.add_argument("--no-grow", action="store_true", help="keep the seed (ablation)")
     ap.add_argument("--static", help="layers,heads,neurons: fixed model, no growth (baseline / A/B)")
@@ -255,7 +258,7 @@ def main():
         m.log.append({"id": len(m.log), "kind": "context", "ctx": a.ctx, "step": 0, "tokens": 0})
         opt = make_opt(m, a.lr, fused=True)
         decider = GR.Decider(a.patience, a.min_rel, warmup=0)
-        ctrl = GR.Controller(frac=a.grow_frac, kappa=a.kappa, min_rel=a.min_rel)
+        ctrl = GR.Controller(frac=a.grow_frac, min_rel=a.min_rel)
         st = {"step": 0, "tokens": 0, "compute": 0, "events": 0, "ctx": a.ctx, "batch_tokens": a.batch_tokens,
               "micro_tokens": a.micro_tokens, "next_eval": a.eval_tokens, "next_snap": 0, "stable_saved": False,
               "sec": 0.0, "hist": []}
@@ -305,7 +308,9 @@ def main():
             st["next_snap"] += a.snapshot_tokens
 
         if st["tokens"] >= st["next_eval"] or st["tokens"] >= a.tokens:
-            st["next_eval"] += a.eval_tokens
+            interval = min(a.eval_tokens, max(a.eval_min, 0.02 * st["tokens"]))
+            st["next_eval"] = st["tokens"] + interval
+            window = max(2 * interval, a.judge_frac * st["tokens"])
             L, X, Y = val_loss(m, val, ctx)
             curve = L.mean(0)
             vl, gain, by_kind = curve.mean().item(), ctx_gain(curve), loss_by_kind(L, Y, kinds)
@@ -324,8 +329,9 @@ def main():
             st["hist"] = (st["hist"] + [(step, vl, st["compute"])])[-5:]
             growing = st["tokens"] < decay_start  # no changes while the LR decays: new units would get no time
 
-            # batch size follows the noise scale (powers of two, so it doesn't jitter)
-            if bn and not a.fixed_batch:
+            # batch size follows the noise scale: powers of two, and only once the estimate leaves [B/2, 2B] (hysteresis;
+            # the estimate is noisy and flipped 32k<->64k every few evals without it)
+            if bn and not a.fixed_batch and not st["batch_tokens"] / 2 < bn < 2 * st["batch_tokens"]:
                 target = 2 ** round(math.log2(min(max(bn, bmin), bmax)))
                 if target != st["batch_tokens"]:
                     ev({"event": "batch", "step": step, "tokens": st["tokens"], "from": st["batch_tokens"], "to": target,
@@ -333,12 +339,14 @@ def main():
                     print(f"  >> batch {st['batch_tokens'] // 1024}k -> {target // 1024}k (noise scale {bn:.0f})", flush=True)
                     st["batch_tokens"] = target
 
-            if ctrl.pending and st["tokens"] >= ctrl.pending["tokens"] + a.judge_tokens:
+            if ctrl.pending and st["tokens"] >= ctrl.pending["tokens"] + ctrl.pending["window"]:
                 fb = ctrl.update(vl, st["compute"], ctx_gain=gain)
                 decider.min_rel = ctrl.min_rel
                 ev({"event": "feedback", "step": step, "tokens": st["tokens"], **fb})
-                print(f"  .. feedback {fb['kind']}: {'paid off' if fb['paid'] else 'did not pay off'} -> "
-                      + " ".join(f"{k} {v:.3g}" for k, v in ctrl.state().items() if k != "pending"), flush=True)
+                belief = " ".join(f"{k} {ctrl.mu[k]:+.2f}±{ctrl.prec[k] ** -0.5:.2f}" for k in GR.KINDS)
+                print(f"  .. feedback {fb['kind']}: {'paid off' if fb['paid'] else 'did not pay off'}"
+                      f" (y {fb.get('y', 0):+.2f}) -> {belief} frac {ctrl.frac:.3g} min_rel {ctrl.min_rel:.3g}"
+                      f" ctx_gain {ctrl.ctx_gain:.3g}", flush=True)
 
             # context doubles while the last doubling still pays
             if growing and not a.fixed_ctx and not ctrl.pending and ctx < a.max_ctx and gain > ctrl.ctx_gain:
@@ -347,44 +355,50 @@ def main():
                               "gain": gain})
                 ev({"event": "context", "step": step, "tokens": st["tokens"], "ctx": st["ctx"], "gain": gain})
                 ctrl.start("context", vl, st["compute"], 0.0)
-                ctrl.pending["tokens"] = st["tokens"]
+                ctrl.pending.update(tokens=st["tokens"], window=window)
                 decider.reset(); st["hist"] = []  # loss at a new length is not comparable
                 print(f"--> context {st['ctx']} (gain from the last doubling {gain:.3f} > {ctrl.ctx_gain:.3f})", flush=True)
-                continue
 
-            trigger = decider.update(step, vl)
-            if trigger and growing and not a.no_grow and not ctrl.pending:
+            plateau = decider.update(step, vl)
+            if growing and not a.no_grow and not ctrl.pending:
                 batches = [train.batch(a.tiny_seqs, ctx, rng, dev) for _ in range(2)]
                 width, depth, heads = GR.tiny_scores(m, batches)
-                decision, _, _ = GR.tiny_decide(width, depth, ctrl.kappa, heads, ctrl.kappa_head)
-                # birth certificate: when, where, why (scores), and what the model got wrong at that moment
-                info = {"event": st["events"], "step": step, "tokens": st["tokens"], "val": round(vl, 4), "ctx": ctx,
-                        "by_kind": by_kind}
-                ids = []
-                if decision == "depth":
-                    press = [u["score"] * (u["sig"] > 0) for u in depth]
-                    ids = GR.grow(m, "depth", press, info, exact=True, like_neighbor=True)
-                elif decision == "width":  # every layer with a significant bottleneck and room grows
-                    for p, u in enumerate(width):
-                        if u["sig"] and m.blocks[m.order[p]].neurons < m.c.max_neurons:
-                            press = [float(q == p) for q in range(len(width))]
-                            ids += GR.grow(m, "width", press, info, exact=True, frac=ctrl.frac, head_rule=False)
-                elif decision == "head":  # one head in every layer whose head score beats its own width score
-                    for p, (u, w) in enumerate(zip(heads, width)):
-                        if u["sig"] and u["score"] > ctrl.kappa_head * (w["score"] if w["sig"] else 0.0) \
-                                and m.blocks[m.order[p]].heads < m.c.max_heads:
-                            ids.append(m.add_head(p, **info, decision="head", pressure=u["score"]))
-                if ids:
-                    ctrl.start(decision, vl, st["compute"], GR.Controller.expected_slope(st["hist"]))
-                    ctrl.pending["tokens"] = st["tokens"]
-                ev({**info, "decision": decision, "units": ids, "hardest": hardest(L, X, Y, tok, kinds),
-                    "ctrl": {k: v for k, v in ctrl.state().items() if k != "pending"},
-                    "tiny": {"width": width, "depth": depth, "heads": heads}, "arch": m.arch(),
-                    "active_params": m.active_params()})
-                st["events"] += 1
-                top = lambda us: f"{max(u['score'] for u in us):.2e}/sig{max(u['sig'] for u in us)}"
-                print(f"  ++ event #{info['event']} w={top(width)} d={top(depth)} h={top(heads)} -> {decision}:"
-                      f" {len(ids)} units, {len(m.order)}L {m.active_params() / 1e6:.2f}M", flush=True)
+                per_param = lambda us, kind: max((u["score"] for u in us if u["sig"]), default=0.0) / GR.unit_cost(m, kind)
+                value = {"width": per_param(width, "width"), "depth": per_param(depth, "depth"),
+                         "head": per_param(heads, "head")}
+                decision, pred = ctrl.choose(value, rng)
+                staged = decision is not None and len(st["hist"]) >= 3 and pred > 0
+                if staged or plateau:
+                    decision = decision or "none"
+                    # birth certificate: when, where, why (scores), and what the model got wrong at that moment
+                    info = {"event": st["events"], "step": step, "tokens": st["tokens"], "val": round(vl, 4), "ctx": ctx,
+                            "by_kind": by_kind, "trigger": "predicted gain" if staged else "plateau",
+                            "predicted_log_gain": pred, "value_per_param": value}
+                    ids = []
+                    if decision == "depth":
+                        press = [u["score"] * (u["sig"] > 0) for u in depth]
+                        ids = GR.grow(m, "depth", press, info, exact=True, like_neighbor=True)
+                    elif decision == "width":  # every layer with a significant bottleneck and room grows
+                        for p, u in enumerate(width):
+                            if u["sig"] and m.blocks[m.order[p]].neurons < m.c.max_neurons:
+                                press = [float(q == p) for q in range(len(width))]
+                                ids += GR.grow(m, "width", press, info, exact=True, frac=ctrl.frac, head_rule=False)
+                    elif decision == "head":  # one head in every layer with a significant head score and room
+                        for p, u in enumerate(heads):
+                            if u["sig"] and m.blocks[m.order[p]].heads < m.c.max_heads:
+                                ids.append(m.add_head(p, **info, decision="head", pressure=u["score"]))
+                    if ids:
+                        ctrl.start(decision, vl, st["compute"], GR.Controller.expected_slope(st["hist"]))
+                        ctrl.pending.update(tokens=st["tokens"], window=window)
+                    ev({**info, "decision": decision, "units": ids, "hardest": hardest(L, X, Y, tok, kinds),
+                        "ctrl": {k: v for k, v in ctrl.state().items() if k != "pending"},
+                        "tiny": {"width": width, "depth": depth, "heads": heads}, "arch": m.arch(),
+                        "active_params": m.active_params()})
+                    st["events"] += 1
+                    top = lambda us: f"{max(u['score'] for u in us):.2e}/sig{max(u['sig'] for u in us)}"
+                    print(f"  ++ event #{info['event']} ({info['trigger']}, pred {pred:+.2f}) w={top(width)} d={top(depth)}"
+                          f" h={top(heads)} -> {decision}:"
+                          f" {len(ids)} units, {len(m.order)}L {m.active_params() / 1e6:.2f}M", flush=True)
         out_of_time = time.time() - t0 > a.hours * 3600
         if step % a.save_every == 0 or st["tokens"] >= a.tokens or out_of_time:
             st.update(sec=sec0 + time.time() - t0, dec_best=decider.best, dec_stale=decider.stale, ctrl=ctrl.state(),

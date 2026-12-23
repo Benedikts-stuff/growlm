@@ -109,7 +109,8 @@ def _tiny_one(m, x, y, group):
             cm = h1.cumsum(1) / torch.arange(1, T + 1, device=h1.device, dtype=h1.dtype)[None, :, None]
             Ah = blk.attn_heads(h1, cos, sin)[keep].float() if blk.heads else None
             lam, null = _bottleneck(cm[keep], -gm[keep].float(), Ah)
-            heads.append(stat(lam, null))
+            D = m.c.head_dim  # a head writes a head_dim subspace: its score sums that many directions
+            heads.append({**stat(lam, null), "score": (lam[:D] ** 2).sum().item()})
     return width, depth, heads
 
 
@@ -245,26 +246,44 @@ def grow(m, decision, press, info, neurons_per_head=128, min_groups=4, exact=Fal
     return ids
 
 
+KINDS = ("width", "depth", "head")
+
+
+def unit_cost(m, kind):
+    """Params a TINY score of that kind is about: `group` new neurons (width; depth = an empty layer with `group`
+    neurons) or one head (head score sums head_dim directions, see tiny_scores). Score / cost makes kinds comparable."""
+    d, D, g = m.c.d_model, m.c.head_dim, m.c.group
+    return 4 * D * d if kind == "head" else 3 * g * d
+
+
 class Controller:
-    """Feedback on how *much* and *which kind* of growth pays off, instead of fixed knobs.
+    """Decides *when*, *which kind* and *how much* to grow from measured outcomes, instead of fixed thresholds.
 
-    After an event, compare the val-loss drop per unit of compute in the window after it with what the trend predicts
-    without growth: LM loss always decelerates, so "slower than before" alone would shrink every step (seen in an A/B
-    run). Expected = last slope x (last slope / slope before it), i.e. the recent deceleration continued.
-    Paid off -> next width step larger (frac x1.5) / depth easier (kappa x0.75) / grow earlier (min_rel x1.5: the
-    plateau trigger fires while the loss still improves by more); didn't -> frac x0.5 / kappa x1.33 / min_rel x0.67.
-    A plateau trigger alone compares the model only with itself: a 1-layer seed kept improving >1% per eval and did not
-    grow, while a fixed 42M model was far ahead (val 2.52 after 26M tokens vs 3.43 after 60M).
-    Compute-normalised, because a bigger model costs more per step: growth must speed up learning per FLOP, not
-    just per step. The values settle by themselves, like a step-size control in an optimizer.
-    shortcut: one noisy window per event; average several events per kind if the knobs oscillate."""
+    Outcome of an event: val-loss drop per compute in the window after it vs. what the trend predicts without growth
+    (LM loss always decelerates, so "slower than before" alone would make every event look bad; seen in an A/B run).
+    y = log(slope_after / expected): > 0 growth sped up learning per FLOP.
 
-    def __init__(self, frac=0.5, kappa=3.0, min_rel=0.01, kappa_head=1.0, ctx_gain=0.01, frac_range=(0.125, 2.0),
-                 kappa_range=(1.0, 10.0), min_rel_range=(0.002, 0.2), kappa_head_range=(0.25, 10.0),
-                 ctx_gain_range=(0.002, 0.2)):
-        self.frac, self.kappa, self.min_rel, self.kappa_head, self.ctx_gain = frac, kappa, min_rel, kappa_head, ctx_gain
-        self.frac_range, self.kappa_range, self.min_rel_range = frac_range, kappa_range, min_rel_range
-        self.kappa_head_range, self.ctx_gain_range = kappa_head_range, ctx_gain_range
+    Which kind: Thompson sampling (Thompson 1933), a contextual bandit. Per kind a Gaussian belief theta_k over y;
+    predicted log gain of kind k now = theta_k (sampled) + log(TINY score per param of k / best kind's). TINY says where
+    the loss wants capacity right now, the bandit learns how far each kind's first-order promise holds. A greedy rule
+    with fixed thresholds (the previous version) never tried depth, so it never learned that depth pays: untried
+    kinds keep a wide belief here and get sampled. Beliefs are discounted toward the prior, as the best kind changes
+    while the model grows.
+
+    When: like Staged Training (Shen et al. 2022) grow as soon as the predicted slope with growth beats the slope
+    without, i.e. the sampled best predicted log gain > 0; there the larger model's slope comes from a scaling law,
+    here from the measured outcomes. Fallback: the plateau trigger (min_rel, tuned by outcome as before).
+
+    How much (width): frac x1.5 if a width step paid, x0.5 if not, like a step-size control.
+    shortcut: one noisy window per event; the bandit averages over events, frac reacts to each."""
+
+    def __init__(self, frac=0.5, min_rel=0.01, ctx_gain=0.01, prior_sd=1.0, noise_sd=1.0, discount=0.8,
+                 frac_range=(0.125, 2.0), min_rel_range=(0.002, 0.2), ctx_gain_range=(0.002, 0.2)):
+        self.frac, self.min_rel, self.ctx_gain = frac, min_rel, ctx_gain
+        self.prior_prec, self.noise_prec, self.discount = prior_sd ** -2, noise_sd ** -2, discount
+        self.mu = {k: 0.0 for k in KINDS}
+        self.prec = {k: self.prior_prec for k in KINDS}
+        self.frac_range, self.min_rel_range, self.ctx_gain_range = frac_range, min_rel_range, ctx_gain_range
         self.pending = None
 
     def start(self, kind, val, compute, expected):
@@ -280,6 +299,16 @@ class Controller:
         s1 = slope(hist[-5], hist[-3])
         return s2 * min(max(s2 / s1, 0.0), 1.0) if s1 > 0 else s2
 
+    def choose(self, value, rng):
+        """value: kind -> TINY score per param (0 = nothing significant). Returns (kind or None, predicted log gain)."""
+        cand = [k for k in KINDS if value.get(k, 0) > 0]
+        if not cand:
+            return None, -math.inf
+        top = max(value[k] for k in cand)
+        pred = {k: rng.normal(self.mu[k], self.prec[k] ** -0.5) + math.log(value[k] / top) for k in cand}
+        best = max(cand, key=pred.get)
+        return best, pred[best]
+
     def update(self, val, compute, ctx_gain=None):
         """Call at the eval that closes the window after an event; returns what changed (for the log).
         For a context extension, `ctx_gain` is the measured use of the new positions (see pretrain.ctx_gain): it paid
@@ -291,20 +320,26 @@ class Controller:
             self.ctx_gain = clip(self.ctx_gain * (2 / 3 if paid else 1.5), self.ctx_gain_range)
             return {"kind": "context", "paid": paid, "gain": ctx_gain, "ctx_gain": self.ctx_gain}
         slope_after = (p["val"] - val) / max(compute - p["compute"], 1.0)
-        paid = slope_after > p["expected"]
-        if p["kind"] == "width":
+        e = p["expected"]
+        if e > 0:
+            y = clip(math.log(max(slope_after, 0.1 * e) / e), (-2.3, 2.3))  # floor: a loss rise counts as 10x worse
+        else:  # trend says no progress: any drop is a gain
+            y = 1.0 if slope_after > max(e, 0.0) else -1.0
+        paid = y > 0
+        for k in KINDS:  # forget toward the prior: the best kind drifts as the model grows
+            self.prec[k] = self.prior_prec + self.discount * (self.prec[k] - self.prior_prec)
+        k = p["kind"]
+        self.mu[k] = (self.mu[k] * self.prec[k] + y * self.noise_prec) / (self.prec[k] + self.noise_prec)
+        self.prec[k] += self.noise_prec
+        if k == "width":
             self.frac = clip(self.frac * (1.5 if paid else 0.5), self.frac_range)
-        elif p["kind"] == "depth":
-            self.kappa = clip(self.kappa * (0.75 if paid else 4 / 3), self.kappa_range)
-        elif p["kind"] == "head":
-            self.kappa_head = clip(self.kappa_head * (0.75 if paid else 4 / 3), self.kappa_head_range)
         self.min_rel = clip(self.min_rel * (1.5 if paid else 2 / 3), self.min_rel_range)
-        return {"kind": p["kind"], "paid": paid, "expected": p["expected"], "slope_after": slope_after,
-                "frac": self.frac, "kappa": self.kappa, "min_rel": self.min_rel, "kappa_head": self.kappa_head}
+        return {"kind": k, "paid": paid, "y": y, "expected": e, "slope_after": slope_after, "frac": self.frac,
+                "min_rel": self.min_rel, "mu": dict(self.mu), "sd": {q: v ** -0.5 for q, v in self.prec.items()}}
 
     def state(self):
-        return {"frac": self.frac, "kappa": self.kappa, "min_rel": self.min_rel, "kappa_head": self.kappa_head,
-                "ctx_gain": self.ctx_gain, "pending": self.pending}
+        return {"frac": self.frac, "min_rel": self.min_rel, "ctx_gain": self.ctx_gain, "mu": dict(self.mu),
+                "prec": dict(self.prec), "pending": self.pending}
 
     def load(self, s):
         for k, v in s.items():

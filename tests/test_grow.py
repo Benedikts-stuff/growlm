@@ -126,19 +126,32 @@ def test_depth_like_neighbor_and_frac():
 
 
 def test_controller_adapts():
-    c = GR.Controller(frac=0.5, kappa=3.0)
+    c = GR.Controller(frac=0.5)
     c.start("width", val=3.0, compute=100.0, expected=1e-3)
     out = c.update(val=2.5, compute=200.0)  # 5e-3 per compute > 1e-3: paid off
-    assert out["paid"] and c.frac == 0.75 and c.pending is None
+    assert out["paid"] and c.frac == 0.75 and c.pending is None and c.mu["width"] > 0
     c.start("width", val=2.5, compute=200.0, expected=1e-3)
     c.update(val=2.5, compute=300.0)  # no improvement
     assert c.frac == 0.375
-    c.start("depth", val=2.5, compute=300.0, expected=1e-3)
-    c.update(val=2.0, compute=400.0)
-    assert c.kappa == 2.25
     for _ in range(20):
         c.start("width", val=2.0, compute=0.0, expected=1.0); c.update(val=2.0, compute=1.0)
     assert c.frac == 0.125 and c.min_rel == 0.002  # stays in range
+    assert c.mu["width"] < -1.5 and c.prec["width"] > c.prec["depth"]  # learned: width doesn't pay; depth untried
+
+
+def test_bandit_explores_untried_and_follows_evidence():
+    import numpy as np
+    rng = np.random.default_rng(0)
+    c = GR.Controller()
+    value = {"width": 1.0, "depth": 0.5, "head": 0.0}  # TINY prefers width, head not significant
+    picks = [c.choose(value, rng)[0] for _ in range(400)]
+    assert "head" not in picks and 0.1 < picks.count("depth") / 400 < 0.5  # explores depth, mostly width
+    for _ in range(6):  # depth keeps paying 3x over trend, width doesn't
+        c.start("depth", 3.0, 0.0, 1.0); c.update(3.0 - 3.0, 1.0)
+        c.start("width", 3.0, 0.0, 1.0); c.update(3.0 - 0.3, 1.0)
+    picks = [c.choose(value, rng)[0] for _ in range(400)]
+    assert picks.count("depth") / 400 > 0.9
+    assert c.choose({"width": 0.0}, rng) == (None, -math.inf)
 
 
 def test_expected_slope_continues_deceleration():
