@@ -141,7 +141,7 @@ class NoiseScale:
     the accumulated batch (|g_b|^2), since E|g_B|^2 = |G|^2 + tr(Sigma)/B. Both parts are averaged (EMA) separately,
     as the single-step estimates are very noisy (McCandlish et al. 2018, appendix A)."""
 
-    def __init__(self, beta=0.99):
+    def __init__(self, beta=0.999):  # ~1000 steps: with 0.99 the estimate swung 10x (15k..280k) between evals
         self.beta, self.g2, self.s, self.n = beta, 0.0, 0.0, 0
 
     def add(self, gs2, bs, gb2, bb):
@@ -152,7 +152,7 @@ class NoiseScale:
         self.n += 1
 
     def value(self):
-        if self.n < 20 or self.g2 <= 0:
+        if self.n < 200 or self.g2 <= 0:
             return None
         k = 1 - self.beta ** self.n  # bias correction cancels in the ratio, kept for readability
         return (self.s / k) / (self.g2 / k)
@@ -182,7 +182,8 @@ def main():
     ap.add_argument("--out", required=True)
     ap.add_argument("--data", default=DATA)
     ap.add_argument("--tokens", type=float, default=15e9, help="token budget (sets the LR schedule)")
-    ap.add_argument("--batch-tokens", type=int, default=65536, help="start value; follows the gradient noise scale")
+    ap.add_argument("--batch-tokens", type=int, default=32768,
+                    help="start value (= the minimum: the batch only grows); follows the gradient noise scale")
     ap.add_argument("--batch-range", default="32768,1048576")
     ap.add_argument("--fixed-batch", action="store_true", help="ablation")
     ap.add_argument("--micro-tokens", type=int, default=16384, help="per forward; full-vocab logits need ~13 B/token")
@@ -240,6 +241,7 @@ def main():
         st = ck["state"]
         ctrl = GR.Controller(); ctrl.load(st["ctrl"])
         gns.load(st["gns"])
+        gns.beta = NoiseScale().beta  # runs started with a shorter average keep their sums, not their beta
         decider = GR.Decider(a.patience, ctrl.min_rel, warmup=0)
         decider.best, decider.stale = st["dec_best"], st["dec_stale"]
         rng = np.random.default_rng(); rng.bit_generator.state = st["rng"]
@@ -329,10 +331,11 @@ def main():
             st["hist"] = (st["hist"] + [(step, vl, st["compute"])])[-5:]
             growing = st["tokens"] < decay_start  # no changes while the LR decays: new units would get no time
 
-            # batch size follows the noise scale: powers of two, and only once the estimate leaves [B/2, 2B] (hysteresis;
-            # the estimate is noisy and flipped 32k<->64k every few evals without it)
-            if bn and not a.fixed_batch and not st["batch_tokens"] / 2 < bn < 2 * st["batch_tokens"]:
-                target = 2 ** round(math.log2(min(max(bn, bmin), bmax)))
+            # batch size follows the noise scale, in powers of two and only upward: the critical batch grows as the loss
+            # falls (Kaplan et al. 2020), so a lower estimate is noise. Never while an event is being judged: a batch
+            # change moves the loss curve and the bandit would credit it to the growth.
+            if bn and not a.fixed_batch and not ctrl.pending and bn >= 2 * st["batch_tokens"]:
+                target = 2 ** math.floor(math.log2(min(bn, bmax)))
                 if target != st["batch_tokens"]:
                     ev({"event": "batch", "step": step, "tokens": st["tokens"], "from": st["batch_tokens"], "to": target,
                         "noise_scale": bn})
