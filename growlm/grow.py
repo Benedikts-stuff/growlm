@@ -249,11 +249,31 @@ def grow(m, decision, press, info, neurons_per_head=128, min_groups=4, exact=Fal
 KINDS = ("width", "depth", "head")
 
 
-def unit_cost(m, kind):
-    """Params a TINY score of that kind is about: `group` new neurons (width; depth = an empty layer with `group`
-    neurons) or one head (head score sums head_dim directions, see tiny_scores). Score / cost makes kinds comparable."""
-    d, D, g = m.c.d_model, m.c.head_dim, m.c.group
-    return 4 * D * d if kind == "head" else 3 * g * d
+def action_value(m, kind, units, frac, min_groups=4):
+    """First-order gain per added param of the growth action as pretrain applies it. `units`: that kind's TINY scores
+    per layer (depth: per gap). Priced by what the action really adds: a depth event copies the layer below (hundreds
+    of neurons and its heads), not the `group` neurons its score is about; pricing it per group made depth look ~50x
+    cheaper than it is, and the run kept adding layers that did not pay."""
+    c, d, D, g = m.c, m.c.d_model, m.c.head_dim, m.c.group
+    blocks = [m.blocks[i] for i in m.order]
+    gain = cost = 0.0
+    if kind == "depth":
+        sig = [p for p, u in enumerate(units) if u["sig"]]
+        if sig and len(m.order) < c.max_layers:
+            p = max(sig, key=lambda q: units[q]["score"])
+            b = blocks[p]
+            gain = units[p]["score"]
+            cost = max(min_groups, b.neurons // g) * g * 3 * d + max(1, b.heads) * 4 * D * d
+    else:
+        for u, b in zip(units, blocks):
+            if not u["sig"]:
+                continue
+            if kind == "width" and b.neurons < c.max_neurons:
+                n = min(max(min_groups, int(b.neurons * frac) // g), (c.max_neurons - b.neurons) // g) * g
+                gain, cost = gain + u["score"], cost + n * 3 * d
+            elif kind == "head" and b.heads < c.max_heads:
+                gain, cost = gain + u["score"], cost + 4 * D * d
+    return gain / cost if cost else 0.0
 
 
 class Controller:
@@ -272,7 +292,9 @@ class Controller:
 
     When: like Staged Training (Shen et al. 2022) grow as soon as the predicted slope with growth beats the slope
     without, i.e. the sampled best predicted log gain > 0; there the larger model's slope comes from a scaling law,
-    here from the measured outcomes. Fallback: the plateau trigger (min_rel, tuned by outcome as before).
+    here from the measured outcomes. No plateau fallback: it forced growth even when every kind was predicted to hurt
+    (its adapted min_rel reached 13-20%, so nearly every eval counted as a plateau). min_rel is still tuned and logged
+    but no longer triggers anything.
 
     How much (width): frac x1.5 if a width step paid, x0.5 if not, like a step-size control.
     shortcut: one noisy window per event; the bandit averages over events, frac reacts to each."""

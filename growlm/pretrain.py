@@ -3,7 +3,7 @@
 Everything that shapes the run adapts from measurements instead of being fixed:
 - where: TINY bottleneck scores for neurons (width), a new layer (depth) and a new head (attention), per layer
 - which kind and when: Thompson sampling over the kinds on measured outcomes, TINY score per param as context; grow
-  as soon as the predicted gain beats continuing (Staged-Training style), or at a plateau (min_rel, tuned by outcome)
+  as soon as the predicted gain beats continuing (Staged-Training style); TINY gain per param the action really adds
 - how much: the width step `frac`, tuned by outcome; events are judged over a window relative to the tokens so far
 - context: doubles (up to --max-ctx) while the model still gains from the last doubling (ctx_gain)
 - batch size: follows the gradient noise scale (McCandlish et al. 2018), estimated from the micro-batches for free
@@ -300,8 +300,11 @@ def main():
                 print(f"OOM: micro-batch now {st['micro_tokens']} tokens", flush=True)
         n_tok = micro * x.numel()
         gns.add(gs2, x.numel(), grad_sq(m), n_tok)
-        torch.nn.utils.clip_grad_norm_(m.parameters(), 1.0)
+        gn = torch.nn.utils.clip_grad_norm_(m.parameters(), 1.0).item()
         opt.step()
+        st["gn_sum"] = st.get("gn_sum", 0.0) + gn  # grad norm / clip rate per eval: is clipping quietly lowering the LR?
+        st["gn_clip"] = st.get("gn_clip", 0) + (gn > 1.0)
+        st["gn_n"] = st.get("gn_n", 0) + 1
         st["tokens"] += n_tok
         st["compute"] += n_tok * m.active_params()
         if st["tokens"] >= st["next_snap"]:
@@ -321,12 +324,15 @@ def main():
             rec = {"step": step, "tokens": st["tokens"], "ctx": ctx, "lr": lr, "loss": round(loss.item(), 4),
                    "val": round(vl, 4), "val512": round(curve[:512].mean().item(), 4), "ctx_gain": round(gain, 4),
                    "by_kind": by_kind,
-                   "batch": st["batch_tokens"], "noise_scale": bn, "compute": st["compute"],
+                   "batch": st["batch_tokens"], "noise_scale": bn,
+                   "grad_norm": st["gn_sum"] / max(st["gn_n"], 1), "clip_frac": st["gn_clip"] / max(st["gn_n"], 1), "compute": st["compute"],
                    "active_params": m.active_params(), "arch": m.arch(), "ctrl": {k: v for k, v in ctrl.state().items() if k != "pending"},
                    "sec": round(st["sec"])}
             log.write(json.dumps(rec) + "\n"); log.flush()
+            st["gn_sum"], st["gn_clip"], st["gn_n"] = 0.0, 0, 0
             print(f"{step:7d} {st['tokens'] / 1e9:6.3f}B ctx {ctx:4d} bs {st['batch_tokens'] // 1024:4d}k loss {loss.item():.3f}"
-                  f" val {vl:.3f} gain {gain:.3f} B_noise {bn or 0:.0f}  {m.active_params() / 1e6:.2f}M {len(m.order)}L"
+                  f" val {vl:.3f} gain {gain:.3f} B_noise {bn or 0:.0f} gn {rec['grad_norm']:.2f}/{rec['clip_frac']:.0%}"
+                  f"  {m.active_params() / 1e6:.2f}M {len(m.order)}L"
                   f"  {st['sec'] / 60:.0f}min", flush=True)
             st["hist"] = (st["hist"] + [(step, vl, st["compute"])])[-5:]
             growing = st["tokens"] < decay_start  # no changes while the LR decays: new units would get no time
@@ -362,20 +368,18 @@ def main():
                 decider.reset(); st["hist"] = []  # loss at a new length is not comparable
                 print(f"--> context {st['ctx']} (gain from the last doubling {gain:.3f} > {ctrl.ctx_gain:.3f})", flush=True)
 
-            plateau = decider.update(step, vl)
             if growing and not a.no_grow and not ctrl.pending:
                 batches = [train.batch(a.tiny_seqs, ctx, rng, dev) for _ in range(2)]
                 width, depth, heads = GR.tiny_scores(m, batches)
-                per_param = lambda us, kind: max((u["score"] for u in us if u["sig"]), default=0.0) / GR.unit_cost(m, kind)
-                value = {"width": per_param(width, "width"), "depth": per_param(depth, "depth"),
-                         "head": per_param(heads, "head")}
+                value = {k: GR.action_value(m, k, us, ctrl.frac) for k, us in
+                         (("width", width), ("depth", depth), ("head", heads))}
                 decision, pred = ctrl.choose(value, rng)
                 staged = decision is not None and len(st["hist"]) >= 3 and pred > 0
-                if staged or plateau:
+                if staged:
                     decision = decision or "none"
                     # birth certificate: when, where, why (scores), and what the model got wrong at that moment
                     info = {"event": st["events"], "step": step, "tokens": st["tokens"], "val": round(vl, 4), "ctx": ctx,
-                            "by_kind": by_kind, "trigger": "predicted gain" if staged else "plateau",
+                            "by_kind": by_kind, "trigger": "predicted gain",
                             "predicted_log_gain": pred, "value_per_param": value}
                     ids = []
                     if decision == "depth":

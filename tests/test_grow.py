@@ -158,3 +158,15 @@ def test_expected_slope_continues_deceleration():
     hist = [(0, 5.0, 0.0), (1, 4.0, 1.0), (2, 3.5, 2.0), (3, 3.25, 3.0), (4, 3.125, 4.0)]
     # slopes per window of 2 evals: 0.75 then 0.1875 -> ratio 0.25 -> expected 0.046875
     assert abs(GR.Controller.expected_slope(hist) - 0.046875) < 1e-9
+
+
+def test_action_value_prices_real_cost():
+    m, x = tiny()
+    m.blocks[m.order[0]].neurons = 640
+    u = [{"score": 1.0, "sig": 1}]
+    d, D = m.c.d_model, m.c.head_dim
+    assert GR.action_value(m, "head", u, 0.5) == 1.0 / (4 * D * d)
+    depth = GR.action_value(m, "depth", [{"score": 1.0, "sig": 1}], 0.5)
+    b = m.blocks[m.order[0]]
+    assert depth == 1.0 / (640 * 3 * d + max(1, b.heads) * 4 * D * d)  # copies the whole layer below
+    assert GR.action_value(m, "width", [{"score": 1.0, "sig": 0}], 0.5) == 0.0
