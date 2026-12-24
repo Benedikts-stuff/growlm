@@ -3,7 +3,7 @@ import torch
 
 from growlm.bench import first_line
 from growlm.model import GrowLM
-from growlm.pretrain import NoiseScale, Windows, ctx_gain, lr_scale, make_opt, save
+from growlm.pretrain import NoiseScale, Windows, ctx_gain, depth_lr, lr_scale, make_opt, save
 from tests.test_model import tiny
 
 
@@ -83,3 +83,10 @@ def test_hardest_and_kinds():
     assert rows[0]["context"].endswith(tok.decode(ids[60:71])[-5:])
     by = loss_by_kind(L, Y, kinds)
     assert set(by) <= set(KINDS) and "keyword" in by
+
+
+def test_depth_lr_matches_sweep():
+    assert depth_lr(1.5e-3, 16) == 1.5e-3
+    assert abs(depth_lr(1.5e-3, 8) - 1.98e-3) < 1e-5  # sweep optimum at 8 layers: 2e-3
+    assert depth_lr(1.5e-3, 1) == 2e-3  # capped for shallow models
+    assert 1.2e-3 < depth_lr(1.5e-3, 24) < 1.4e-3

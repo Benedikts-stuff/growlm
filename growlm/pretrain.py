@@ -113,14 +113,28 @@ def ctx_gain(curve):
     return ((a - b) / curve.mean()).item()
 
 
-def make_opt(m, lr, fused=False):
-    """AdamW with its own group for each layer's output weights (w_down, wo), so their LR can follow the layer's width."""
+def make_opt(m, lr, fused=False, kind="adamw"):
+    """AdamW with its own group for each layer's output weights (w_down, wo), so their LR can follow the layer's width.
+    kind="prodigy": LR-free Adam (Mishchenko & Defazio 2023) estimates the step size d from the run; lr is then a
+    multiplier on d (1.0), and the schedule and per-layer scales still apply on top."""
     groups = [{"params": [m.emb] + [p for b in m.blocks for p in (b.qkv, b.w_gate, b.w_up)], "weight_decay": 0.1, "key": "base"}]
     for i, b in enumerate(m.blocks):
         groups += [{"params": [b.w_down], "weight_decay": 0.1, "key": f"down{i}"},
                    {"params": [b.wo], "weight_decay": 0.1, "key": f"wo{i}"}]
     groups.append({"params": [m.norm] + [p for b in m.blocks for p in (b.n1, b.n2)], "weight_decay": 0.0, "key": "norm"})
+    if kind == "prodigy":
+        from prodigyopt import Prodigy
+        return Prodigy(groups, lr=lr, betas=(0.9, 0.95), weight_decay=0.1, decouple=True, use_bias_correction=True,
+                       safeguard_warmup=True)
     return torch.optim.AdamW(groups, lr=lr, betas=(0.9, 0.95), fused=fused)
+
+
+def depth_lr(lr, layers, ref_layers=16, power=0.4, cap=2e-3):
+    """Peak LR for the current depth. Sweep (static models, 60M tokens, AdamW + per-layer scales): best LR 2e-3 at
+    8 layers (34M params), 1.5e-3 at 16 layers (59M); 4e-3 fell apart at 16 layers (+10% loss) but not at 8 (+1%).
+    So the optimum drops ~L^-0.4 with depth, which per-layer width scaling does not cover. Capped at the best value
+    measured for shallow models. shortcut: fitted on 2 depths; extrapolates to 24 layers (~1.3e-3)."""
+    return min(cap, lr * (ref_layers / max(layers, 1)) ** power)
 
 
 def lr_scale(m, key, ref_neurons=256, ref_heads=2, cap=1.0):
@@ -193,7 +207,10 @@ def main():
     ap.add_argument("--layers", type=int, default=24, help="caps (24 x 8 heads x 2048 neurons = ~125M with embedding)")
     ap.add_argument("--heads", type=int, default=8)
     ap.add_argument("--neurons", type=int, default=2048)
-    ap.add_argument("--lr", type=float, default=1e-3)
+    ap.add_argument("--lr", type=float, default=1.5e-3,
+                    help="peak LR at 16 layers, scaled with depth (depth_lr); with --opt prodigy: multiplier (1.0)")
+    ap.add_argument("--fixed-lr", action="store_true", help="same peak LR at every depth (ablation, LR sweeps)")
+    ap.add_argument("--opt", choices=["adamw", "prodigy"], default="adamw")
     ap.add_argument("--warmup-tokens", type=float, default=3.3e7)
     ap.add_argument("--decay-frac", type=float, default=0.2,
                     help="WSD: constant LR, then cosine to 10%% over the last fraction of tokens; stable.pt is saved "
@@ -221,6 +238,8 @@ def main():
     a = ap.parse_args()
 
     os.makedirs(a.out, exist_ok=True)
+    if a.opt == "prodigy":
+        a.no_mup = True  # Prodigy shares one step size d across groups: no per-layer LR scales
     dev = "cuda"
     bmin, bmax = map(int, a.batch_range.split(","))
     ck_path = os.path.join(a.out, "last.pt")
@@ -236,7 +255,7 @@ def main():
     if a.resume:
         ck = torch.load(ck_path, map_location=dev, weights_only=False)
         m = GrowLM.load(ck_path, dev)
-        opt = make_opt(m, a.lr, fused=True)
+        opt = make_opt(m, a.lr, fused=a.opt == "adamw", kind=a.opt)
         opt.load_state_dict(ck["opt"])
         st = ck["state"]
         ctrl = GR.Controller(); ctrl.load(st["ctrl"])
@@ -258,7 +277,7 @@ def main():
         else:
             m = GrowLM.seed(c, step=0, tokens=0, event=-1, decision="seed").to(dev)
         m.log.append({"id": len(m.log), "kind": "context", "ctx": a.ctx, "step": 0, "tokens": 0})
-        opt = make_opt(m, a.lr, fused=True)
+        opt = make_opt(m, a.lr, fused=a.opt == "adamw", kind=a.opt)
         decider = GR.Decider(a.patience, a.min_rel, warmup=0)
         ctrl = GR.Controller(frac=a.grow_frac, min_rel=a.min_rel)
         st = {"step": 0, "tokens": 0, "compute": 0, "events": 0, "ctx": a.ctx, "batch_tokens": a.batch_tokens,
@@ -277,7 +296,8 @@ def main():
             save(os.path.join(a.out, "stable.pt"), m, opt, st)
             st["stable_saved"] = True
         d = max(0.0, (st["tokens"] - decay_start) / (a.tokens - decay_start))
-        lr = a.lr * min(1.0, (st["tokens"] + 1) / a.warmup_tokens) * (0.1 + 0.9 * 0.5 * (1 + math.cos(math.pi * d)))
+        peak = a.lr if a.fixed_lr or a.opt == "prodigy" else depth_lr(a.lr, len(m.order))
+        lr = peak * min(1.0, (st["tokens"] + 1) / a.warmup_tokens) * (0.1 + 0.9 * 0.5 * (1 + math.cos(math.pi * d)))
         for g in opt.param_groups:
             g["lr"] = lr * (1.0 if a.no_mup else lr_scale(m, g["key"]))
         while True:  # unattended runs: on OOM (the model grew) halve the micro-batch and redo the step
