@@ -100,8 +100,10 @@ def hardest(L, X, Y, tok, kinds, n=8, skip=64, before=48):
         w, t = divmod(i, L.size(1) - skip)
         t += skip
         tgt = Y[w, t].item()
+        ids = X[w, max(0, t + 1 - before):t + 1].tolist()
+        cut = max((k for k, i in enumerate(ids) if i == 0), default=-1)  # EOS decodes to "": keep only the current file
         rows.append({"loss": round(L[w, t].item(), 3), "kind": KINDS[kinds[tgt]], "target": tok.decode([tgt]),
-                     "context": tok.decode(X[w, max(0, t + 1 - before):t + 1].tolist())})
+                     "context": tok.decode(ids[cut + 1:]), "bof": cut >= 0})
     return rows
 
 
@@ -389,8 +391,16 @@ def main():
                 print(f"--> context {st['ctx']} (gain from the last doubling {gain:.3f} > {ctrl.ctx_gain:.3f})", flush=True)
 
             if growing and not a.no_grow and not ctrl.pending:
-                batches = [train.batch(a.tiny_seqs, ctx, rng, dev) for _ in range(2)]
-                width, depth, heads = GR.tiny_scores(m, batches)
+                while True:  # TINY holds full-vocab logits for all its sequences: on OOM measure on fewer
+                    try:
+                        batches = [train.batch(a.tiny_seqs, ctx, rng, dev) for _ in range(2)]
+                        width, depth, heads = GR.tiny_scores(m, batches)
+                        break
+                    except torch.OutOfMemoryError:
+                        batches = None; torch.cuda.empty_cache()
+                        assert a.tiny_seqs > 1, "OOM in TINY with a single sequence"
+                        a.tiny_seqs //= 2
+                        print(f"OOM in TINY: now {a.tiny_seqs} sequences per batch", flush=True)
                 value = {k: GR.action_value(m, k, us, ctrl.frac) for k, us in
                          (("width", width), ("depth", depth), ("head", heads))}
                 decision, pred = ctrl.choose(value, rng)

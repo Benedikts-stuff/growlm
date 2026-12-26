@@ -1,0 +1,162 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>growlm: a language model that grew itself</title>
+<meta name="claude:search" content="Interactive showcase of a self-growing transformer language model trained on Python code. Scrub a timeline to watch it grow from one layer to 22, hover any neuron to read its birth certificate, and compare it with a fixed-shape baseline at equal compute. Dark, technical look with animated architecture view and charts; an ML experiment log or research explainer.">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect x='2' y='8' width='3' height='6' fill='%239887ef'/%3E%3Crect x='6.5' y='4' width='3' height='10' fill='%23338ced'/%3E%3Crect x='11' y='2' width='3' height='12' fill='%23e24d8b'/%3E%3C/svg%3E">
+<meta name="description" content="A transformer that starts as one layer with one head and 16 neurons, and grows itself, logging a birth certificate for every unit it adds.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="style.css?v=14">
+</head>
+<body>
+<div class="grid-bg" aria-hidden="true"></div>
+
+<header class="hero">
+  <div class="wrap">
+    <p class="eyebrow mono">growlm · experiment log</p>
+    <h1>This model <span class="glow">grew itself.</span></h1>
+    <p class="lede">It started as one transformer layer with a single attention head and 16 neurons.
+      Over 4.8 billion tokens of Python, it decided on its own when to grow, where, and by how much,
+      and it wrote a birth certificate for every one of the <b id="n-births">4,079</b> units it added.</p>
+    <div class="stats" id="stats"></div>
+  </div>
+</header>
+
+<main>
+<section class="wrap" id="explorer">
+  <div class="sec-head">
+    <h2><span class="num mono">01</span> Watch it grow</h2>
+    <p>Each column is one layer, from input (left) to output (right). Squares on top are attention heads, the
+      grid below is the MLP, one cell per 8 neurons. Press play or drag the timeline; hover a cell to read its birth certificate.</p>
+  </div>
+  <div class="stage">
+    <div class="arch-wrap">
+      <canvas id="arch" aria-label="Architecture of the model at the selected point in training"></canvas>
+      <div class="arch-hud mono" id="hud"></div>
+    </div>
+    <aside class="cert" id="cert" aria-live="polite"></aside>
+  </div>
+  <div class="timeline" id="p-grid"></div>
+  <div class="legend mono">
+    <span><i class="sw sw-width"></i>width (neurons)</span>
+    <span><i class="sw sw-head"></i>attention head</span>
+    <span><i class="sw sw-depth"></i>new layer</span>
+    <span class="dim">brightness = how recently it was born</span>
+  </div>
+</section>
+
+<section class="wrap" id="wiring">
+  <div class="sec-head">
+    <h2><span class="num mono">02</span> The wiring</h2>
+    <p>The same run as a circuit. The residual stream (blue) carries every token from the embedding to the output.
+      Each layer reads from it twice and writes back: attention heads above, MLP neurons below, where bar length is the
+      number of neurons. Hollow rings are head slots it never used.</p>
+  </div>
+  <div class="topo-stage">
+    <div class="arch-hud mono" id="hud2"></div>
+    <canvas id="topo" aria-label="Topology of the model: residual stream with attention heads and MLP per layer"></canvas>
+  </div>
+  <div class="timeline" id="p-topo"></div>
+</section>
+
+<section class="wrap" id="decide">
+  <div class="sec-head">
+    <h2><span class="num mono">03</span> How it decides</h2>
+    <p>Every few million tokens the model measures where its loss is bottlenecked (TINY: the best new direction for
+      a neuron, a head or a whole layer, tested against a shuffled noise floor). A Thompson-sampling bandit then
+      bets on the kind of growth that has paid off so far, and grows only if the predicted speed-up beats
+      the trend without growth. After each event it checks the result and updates its belief.</p>
+  </div>
+  <div class="two">
+    <div class="chart-block">
+      <h3>Belief: does this kind of growth pay off?</h3>
+      <p class="sub">Posterior mean ± 1 sd of the log speed-up per growth kind, after each judged event. Above 0 = it sped learning up.</p>
+      <div class="chart" id="belief"></div>
+    </div>
+    <div class="chart-block">
+      <h3>What it chose, and whether it worked</h3>
+      <p class="sub">All 42 growth events in order. Filled = paid off, hollow = did not, grey = not judged.</p>
+      <div class="chart" id="choices"></div>
+    </div>
+  </div>
+</section>
+
+<section class="wrap" id="compare">
+  <div class="sec-head">
+    <h2><span class="num mono">04</span> Grown vs. built</h2>
+    <p>The honest test: a model of the same size with a classic fixed shape (18 layers × 8 heads × 1536 neurons, 86.5M parameters),
+      trained with the same data, code and rules, plotted against the same compute. Hover the chart to compare
+      how much compute each needs for the same loss.</p>
+    <p class="verdict-line"><b>Result: the fixed shape won, clearly.</b> It reached the grown model's final loss (1.418) with about a sixth
+      of the compute. At equal compute (2×10¹⁸ FLOPs) its loss is 1.28 against 1.45, and on RepoBench it completes 15.6% of lines
+      exactly against 13.1%. In this setup, growing cost more than it saved.</p>
+  </div>
+  <div class="chart-block">
+    <h3>Validation loss vs. training compute</h3>
+    <p class="sub" id="loss-sub">FLOPs on a log scale. Dots mark growth events.</p>
+    <div class="chart tall" id="loss"></div>
+    <details class="table-view"><summary class="mono">show as table</summary><div id="loss-table"></div></details>
+  </div>
+  <div class="two">
+    <div class="chart-block">
+      <h3>RepoBench next-line exact match</h3>
+      <p class="sub">1000 Python files from late-2023 repos; predict the next line. tiny_starcoder_py (164M parameters, ~100B tokens) for reference.</p>
+      <div class="chart" id="bench"></div>
+      <details class="table-view"><summary class="mono">show as table</summary><div id="bench-table"></div></details>
+    </div>
+    <div class="chart-block">
+      <h3>The shape it found</h3>
+      <p class="sub">Neurons (up) and heads (down) per layer, input to output. Dashed: the hand-designed baseline.</p>
+      <div class="chart" id="shape"></div>
+    </div>
+  </div>
+</section>
+
+<section class="wrap" id="learned">
+  <div class="sec-head">
+    <h2><span class="num mono">05</span> What it learned, and when</h2>
+    <p>Validation loss split by the kind of token being predicted. Names (identifiers) start hardest and stay hardest;
+      layout tokens (newlines, indentation, operators) end up the easiest.</p>
+  </div>
+  <div class="multiples" id="kinds"></div>
+</section>
+
+<section class="wrap" id="samples">
+  <div class="sec-head">
+    <h2><span class="num mono">06</span> Next-line predictions</h2>
+    <p>Real RepoBench examples, greedy decoding, same prompt for both models.</p>
+  </div>
+  <div class="tabs mono" role="tablist" id="tabs"></div>
+  <div class="samples" id="cards"></div>
+</section>
+
+<section class="wrap" id="honest">
+  <div class="sec-head">
+    <h2><span class="num mono">07</span> The fine print</h2>
+  </div>
+  <div class="prose">
+    <ul>
+      <li><b>Not a frontier result.</b> tiny_starcoder_py still completes more lines exactly (23.1% vs 13.1%). Ours used roughly 2% of its compute,
+        but early points on any scaling curve are cheap, and our data (python-edu) is cleaner than its raw GitHub code. The fixed-shape
+        baseline above is the comparison that isolates growth, and growth lost it.</li>
+      <li><b>Why growth lost, as far as I can tell.</b> The grown model spent its first billion tokens much smaller than the baseline, and
+        every new unit starts at zero and has to catch up. This run does not separate those causes, and other growth rules or caps could change the outcome.</li>
+      <li><b>Caps shaped the result.</b> Weights were pre-allocated up to 24 layers × 8 heads × 2048 neurons. From ~0.3B tokens on, the
+        measurements asked for more heads in a layer that was already full, so the controller grew depth instead.</li>
+      <li><b>Adaptive growth is not new.</b> Staged Training, AutoProg, MSG, LAG, GradMax and TINY all decide when or where to grow.
+        What this project adds is the full, inspectable record: every unit's birth, why it was added, and whether it paid off.</li>
+      <li>Single RTX 3090, ~20 hours. Context grew 512 → 2048, batch 32k → 128k tokens, both chosen during training.</li>
+    </ul>
+  </div>
+</section>
+</main>
+
+<div id="tip" class="tip mono" role="tooltip"></div>
+<footer class="wrap mono dim">growlm · built on one GPU · data and code in the repository</footer>
+<script src="app.js?v=12"></script>
+</body>
+</html>

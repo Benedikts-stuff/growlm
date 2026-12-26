@@ -24,7 +24,8 @@ REPOBENCH = "/mnt/mimo/growlm/data/raw/repobench/in_file-00000-of-00001-9721c68f
 def load_model(path, dev):
     if path.endswith(".pt"):
         from growlm.model import GrowLM
-        m = GrowLM.load(path, dev)
+        d = torch.load(path, map_location="cpu")
+        m = GrowLM.from_active(d, dev) if "blocks" in d else GrowLM.load(path, dev)  # snapshot or checkpoint
         return m.eval(), (lambda x: m(x)), m.c.ctx
     from transformers import AutoModelForCausalLM
     m = AutoModelForCausalLM.from_pretrained(path, dtype=torch.bfloat16).to(dev).eval()
