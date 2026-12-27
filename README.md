@@ -4,7 +4,7 @@ A small transformer that grows itself. It starts as one layer with one attention
 during training when and where to add neurons, heads or layers, and writes a birth certificate for every unit it adds.
 Trained on Python ([python-edu](https://huggingface.co/datasets/Avelina/python-edu-cleaned)) on one RTX 3090.
 
-**Interactive page:** [LINK TO SITE]
+**Interactive page:** [growlm.vercel.app](https://growlm.vercel.app/)
 
 ![The model growing from 1 to 22 layers](post/img/growth.gif)
 

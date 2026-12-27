@@ -10,13 +10,13 @@ I wanted to try the opposite. Start with almost nothing, and let the model add c
 
 This is that experiment: **growlm**, a small Python code model trained on one RTX 3090. It grew from 25M to 87M parameters and from 1 to 22 layers over 4.8 billion tokens, and it wrote **4,079 birth certificates** along the way.
 
-**Interactive version, with every certificate clickable:** [LINK TO SITE]
+**Interactive version, with every certificate clickable:** [growlm.vercel.app](https://growlm.vercel.app/)
 
 ---
 
 ## How a network decides to grow
 
-Every few million tokens the model stops and asks one question: *where is my loss stuck?*
+Every few million tokens the model stops and asks: *where is my loss stuck?*
 
 To answer it, it uses a method called TINY (Verbockhaven et al., 2024). For each layer it computes the best possible new neuron, the input direction that would cut the loss the most if a neuron were added there. It does the same for a brand-new attention head and for a whole new layer between two existing ones. Each candidate is tested against a noise floor (the same calculation on shuffled data), and it only counts if it beats that floor on two independent batches.
 
@@ -74,7 +74,7 @@ So in this setup, growing cost more than it saved. My best guess at why: the gro
 
 ## Try it
 
-The interactive page lets you scrub through the whole run, hover any neuron to read its birth certificate, and compare against the fixed-shape baseline at equal compute: [LINK TO SITE]
+The interactive page lets you scrub through the whole run, hover any neuron to read its birth certificate, and compare against the fixed-shape baseline at equal compute: [growlm.vercel.app](https://growlm.vercel.app/)
 
 Everything ran on a single RTX 3090 in about 20 hours.
 
