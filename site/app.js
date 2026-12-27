@@ -228,10 +228,8 @@ function gridView() {
     for (const l of Lo.layers) {
       const x = xPos[l], L = GW.unit(l), lb = GW.layerBirth[l] ?? 0, rl = recency(lb);
       const yH = Lo.top, yG = Lo.top + Lo.headH + 10;
-      ctx.strokeStyle = rl > 0.02 && lb > 0 ? mix(C["line-2"], C.depth, rl) : C.line;
-      ctx.lineWidth = rl > 0.02 && lb > 0 ? 1 + rl * 1.5 : 1;
+      ctx.strokeStyle = C.line; ctx.lineWidth = 1;
       roundRect(ctx, x - 4, yH - 4, Lo.colW + 8, Lo.gridH + Lo.headH + 18, 6); ctx.stroke();
-      if (rl > 0.05 && lb > 0) { ctx.shadowColor = C.depth; ctx.shadowBlur = 18 * rl; ctx.stroke(); ctx.shadowBlur = 0; }
       const heads = L.h.filter(b => b.t <= T);
       for (let k = 0; k < CAP_H; k++) {
         const hx = x + (k % 4) * Lo.headS + 1, hy = yH + Math.floor(k / 4) * Lo.headS + 1, s = Math.max(1, Lo.headS - 2), b = heads[k];
@@ -248,7 +246,15 @@ function gridView() {
         ctx.fillRect(cx, cy, s, s);
       }
       ctx.globalAlpha = 1;
-      if (hover === l) { ctx.strokeStyle = C.text; ctx.lineWidth = 1; roundRect(ctx, x - 4, yH - 4, Lo.colW + 8, Lo.gridH + Lo.headH + 18, 6); ctx.stroke(); }
+    }
+    // outlines last, so the next column's frame can't paint over their right edge
+    for (const l of Lo.layers) {
+      const lb = GW.layerBirth[l] ?? 0, rl = recency(lb), box = () => roundRect(ctx, xPos[l] - 4, Lo.top - 4, Lo.colW + 8, Lo.gridH + Lo.headH + 18, 6);
+      if (rl > 0.02 && lb > 0) {
+        ctx.strokeStyle = mix(C["line-2"], C.depth, rl); ctx.lineWidth = 1 + rl * 1.5; box(); ctx.stroke();
+        if (rl > 0.05) { ctx.shadowColor = C.depth; ctx.shadowBlur = 18 * rl; ctx.stroke(); ctx.shadowBlur = 0; }
+      }
+      if (hover === l) { ctx.strokeStyle = C.text; ctx.lineWidth = 1; box(); ctx.stroke(); }
     }
     ctx.fillStyle = C["text-3"]; ctx.font = "11px JetBrains Mono, monospace";
     if (Lo.layers.length && W >= 600) {  // no room for the io labels on phones
